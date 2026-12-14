@@ -19,15 +19,12 @@ namespace zwuiix\store;
 
 use BackedEnum;
 use DateTimeImmutable;
-use DateTimeInterface;
 use pocketmine\event\Cancellable;
 use pocketmine\event\Event as PocketMineEvent;
 use pocketmine\promise\Promise;
 use pocketmine\promise\PromiseResolver;
 use pocketmine\Server;
 use zwuiix\store\async\StoreIncludesLoadAsyncTask;
-use zwuiix\store\async\StoreLoadAsyncTask;
-use zwuiix\store\async\StoreRemoteLoadAsyncTask;
 use zwuiix\store\async\StoreSaveAsyncTask;
 use zwuiix\store\codec\StoreSourceEditor;
 use zwuiix\store\data\PathAccessor;
@@ -50,19 +47,18 @@ use zwuiix\store\event\StoreReloadEvent;
 use zwuiix\store\event\StoreSaveEvent;
 use zwuiix\store\event\StoreTransactionEvent;
 use zwuiix\store\event\StoreValidationFailedEvent;
-use zwuiix\store\exception\StoreConflictException;
 use zwuiix\store\exception\StoreException;
-use zwuiix\store\exception\StoreLockException;
 use zwuiix\store\mapping\StoreMapper;
-use zwuiix\store\merge\StoreConflictPolicy;
 use zwuiix\store\merge\StoreMergeConflict;
-use zwuiix\store\merge\StoreMergeDecision;
 use zwuiix\store\merge\StoreMergeResult;
+use zwuiix\store\merge\StoreMerger;
 use zwuiix\store\migration\StoreMigrationRunner;
 use zwuiix\store\runtime\Environment;
 use zwuiix\store\runtime\StoreAuditLog;
+use zwuiix\store\runtime\StoreHooks;
 use zwuiix\store\runtime\StoreInterpolator;
 use zwuiix\store\runtime\StoreLogger;
+use zwuiix\store\runtime\StoreObserver;
 use zwuiix\store\runtime\StoreProfile;
 use zwuiix\store\runtime\StoreWatcher;
 use zwuiix\store\security\StoreSecret;
@@ -70,27 +66,23 @@ use zwuiix\store\storage\StoreBackupManager;
 use zwuiix\store\storage\StoreBackupPolicy;
 use zwuiix\store\storage\StoreDependencyGraph;
 use zwuiix\store\storage\StoreFilePolicy;
+use zwuiix\store\storage\StoreFileReader;
+use zwuiix\store\storage\StoreFileWriter;
 use zwuiix\store\storage\StoreIncludeLoader;
-use zwuiix\store\storage\StoreRemote;
 use zwuiix\store\validation\StoreSchema;
 use zwuiix\store\validation\StoreValidationException;
 use zwuiix\store\validation\StoreValidationResult;
 
-use function array_filter;
-use function array_is_list;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_pop;
 use function array_replace_recursive;
-use function array_slice;
-use function array_unique;
 use function array_values;
 use function chmod;
 use function count;
 use function date;
 use function dirname;
-use function enum_exists;
 use function fclose;
 use function file_get_contents;
 use function file_put_contents;
@@ -102,20 +94,13 @@ use function getmypid;
 use function hash;
 use function hash_file;
 use function is_array;
-use function is_bool;
 use function is_dir;
 use function is_file;
-use function is_float;
-use function is_int;
 use function is_string;
 use function max;
-use function microtime;
 use function mkdir;
-use function parse_url;
-use function pathinfo;
 use function rename;
 use function sprintf;
-use function str_starts_with;
 use function tempnam;
 use function trim;
 use function unlink;
@@ -123,8 +108,6 @@ use function usleep;
 use const LOCK_EX;
 use const LOCK_NB;
 use const LOCK_UN;
-use const PATHINFO_EXTENSION;
-use const PHP_URL_PATH;
 
 /**
  * Independent configuration store with multiple codecs.
@@ -164,13 +147,11 @@ class Store
 
 	private StoreBackupPolicy $backupPolicy;
 
+	private StoreFileWriter $fileWriter;
+
 	private ?StoreLogger $logger;
 
 	private ?StoreWatcher $watcher = null;
-
-	private ?StoreAuditLog $auditLog = null;
-
-	private ?int $auditListener = null;
 
 	private ?StoreDependencyGraph $dependencyGraph = null;
 
@@ -181,45 +162,16 @@ class Store
 
 	private bool $autoSavePending = false;
 
-	private int $historyLimit = 0;
+	private StoreObserver $observer;
 
-	/** @var list<StoreChangeRecord> */
-	private array $history = [];
-
-	/** @var array<int, array{path: string, listener: callable}> */
-	private array $pathListeners = [];
-
-	private int $nextPathListener = 1;
-
-	/** @var Promise<bool>|null */
-	private ?Promise $activeSavePromise = null;
-
-	private ?int $activeSaveRevision = null;
-
-	private int $asyncGeneration = 0;
+	private StoreAsyncSaveState $asyncSaveState;
 
 	/** @var Promise<self>|null */
 	private ?Promise $activeReloadPromise = null;
 
-	/** @var list<PromiseResolver<bool>> */
-	private array $queuedSaveResolvers = [];
+	private StoreTransactionState $transactionState;
 
-	private int $transactionDepth = 0;
-
-	/**
-	 * @var list<array{
-	 *     values: array<string, mixed>,
-	 *     loadedValues: array<string, mixed>,
-	 *     nestedCache: array<string, mixed>,
-	 *     revision: int,
-	 *     dirty: bool,
-	 *     autoSavePending: bool
-	 * }>
-	 */
-	private array $transactionSnapshots = [];
-
-	/** @var array<string, list<callable>> */
-	private array $hooks = [];
+	private StoreHooks $hooks;
 
 	/**
 	 * Creates a Store and loads it synchronously.
@@ -252,13 +204,21 @@ class Store
 		bool                 $dispatchEvents = true,
 		?StoreCodecInterface $customCodec = null,
 	) {
+		$this->asyncSaveState = new StoreAsyncSaveState();
+		$this->observer = new StoreObserver();
+		$this->transactionState = new StoreTransactionState();
+		$this->hooks = new StoreHooks();
 		$this->path = $file;
-		$this->format = self::resolveFormat($file, $format);
+		$this->format = StoreDocumentFactory::resolveFormat($file, $format);
 		$this->passphrase = $passphrase;
 		$this->customCodec = $customCodec;
 		$this->filePolicy = $filePolicy ?? ($this->format === StoreFormat::Encrypted ? StoreFilePolicy::secure() : new StoreFilePolicy());
 		$this->backupPolicy = $backupPolicy ?? StoreBackupPolicy::disabled();
 		$this->logger = $logger;
+		$this->fileWriter = new StoreFileWriter($this->filePolicy, $this->backupPolicy, function (string $backupPath) : void {
+			$this->dispatch(new StoreBackupEvent($this, $backupPath));
+			$this->logger?->debug("Created Store backup '{$backupPath}'.");
+		});
 		$created = $file !== '' && !is_file($file);
 
 		if ($initialData !== null) {
@@ -303,6 +263,13 @@ class Store
 		}
 	}
 
+	/** Give a cloned Store independent transactions and hook registrations. */
+	public function __clone()
+	{
+		$this->transactionState = clone $this->transactionState;
+		$this->hooks = clone $this->hooks;
+	}
+
 	/**
 	 * Opens a Store file synchronously.
 	 *
@@ -319,14 +286,7 @@ class Store
 		array                $defaults = [],
 		?string              $passphrase = null,
 	) : self {
-		if ($format === null) {
-			$customCodec = StoreCodecRegistry::extension(pathinfo($file, PATHINFO_EXTENSION));
-			if ($customCodec !== null) {
-				return self::openWithCodec($file, $customCodec, $defaults, $passphrase);
-			}
-		}
-
-		return new self($file, $format, $defaults, $passphrase);
+		return StoreDocumentFactory::openWithPolicy($file, $format, $defaults, $passphrase);
 	}
 
 	/**
@@ -350,14 +310,7 @@ class Store
 		?StoreBackupPolicy   $backupPolicy = null,
 		?StoreLogger         $logger = null,
 	) : self {
-		if ($format === null) {
-			$customCodec = StoreCodecRegistry::extension(pathinfo($file, PATHINFO_EXTENSION));
-			if ($customCodec !== null) {
-				return self::openWithCodec($file, $customCodec, $defaults, $passphrase, $filePolicy, $backupPolicy, $logger);
-			}
-		}
-
-		return new self($file, $format, $defaults, $passphrase, null, $filePolicy, $backupPolicy, $logger);
+		return StoreDocumentFactory::openWithPolicy($file, $format, $defaults, $passphrase, $filePolicy, $backupPolicy, $logger);
 	}
 
 	/**
@@ -381,9 +334,7 @@ class Store
 		?StoreBackupPolicy   $backupPolicy = null,
 		?StoreLogger         $logger = null,
 	) : self {
-		$store = new self($file, self::resolveFormat($file, null), $defaults, $passphrase, null, $filePolicy, $backupPolicy, $logger, true, $codec);
-
-		return $store;
+		return StoreDocumentFactory::openWithCodec($file, $codec, $defaults, $passphrase, $filePolicy, $backupPolicy, $logger);
 	}
 
 	/**
@@ -398,9 +349,7 @@ class Store
 	 */
 	public static function fromStringWithCodec(string $contents, StoreCodecInterface $codec, ?string $path = null, ?string $passphrase = null, array $defaults = []) : self
 	{
-		$data = $codec->decode($contents, $passphrase);
-
-		return new self($path ?? '', $path === null ? StoreFormat::Json : StoreFormat::fromPath($path), $defaults, $passphrase, $data, null, null, null, true, $codec);
+		return StoreDocumentFactory::fromStringWithCodec($contents, $codec, $path, $passphrase, $defaults);
 	}
 
 	/**
@@ -428,7 +377,7 @@ class Store
 		?StoreBackupPolicy   $backupPolicy = null,
 		?StoreLogger         $logger = null,
 	) : self {
-		$resolvedFormat = self::resolveFormat($file, $format);
+		$resolvedFormat = StoreDocumentFactory::resolveFormat($file, $format);
 		$included = StoreIncludeLoader::load($file, $resolvedFormat, $passphrase);
 		$store = new self($file, $resolvedFormat, $defaults, $passphrase, $included['values'], $filePolicy, $backupPolicy, $logger);
 		$store->setDependencies($included['graph'], $included['files']);
@@ -459,7 +408,7 @@ class Store
 		?StoreLogger         $logger = null,
 	) : Promise {
 		$resolver = new PromiseResolver();
-		$resolvedFormat = self::resolveFormat($file, $format);
+		$resolvedFormat = StoreDocumentFactory::resolveFormat($file, $format);
 		$workerResolver = new PromiseResolver();
 		$workerResolver->getPromise()->onCompletion(function(array $result) use ($file, $resolvedFormat, $defaults, $passphrase, $filePolicy, $backupPolicy, $logger, $resolver) : void {
 			try {
@@ -525,9 +474,7 @@ class Store
 		?string     $passphrase = null,
 		array       $defaults = [],
 	) : self {
-		$data = StoreCodecRegistry::get($format)->decode($contents, $passphrase);
-
-		return new self($path ?? '', $format, $defaults, $passphrase, $data);
+		return StoreDocumentFactory::fromString($contents, $format, $path, $passphrase, $defaults);
 	}
 
 	/**
@@ -546,7 +493,7 @@ class Store
 		?string     $path = null,
 		?string     $passphrase = null,
 	) : self {
-		return new self($path ?? '', $format, [], $passphrase, $values);
+		return StoreDocumentFactory::fromArray($values, $format, $path, $passphrase);
 	}
 
 	/**
@@ -577,13 +524,7 @@ class Store
 		?string              $signature = null,
 		?string              $publicKey = null,
 	) : self {
-		$contents = StoreRemote::fetch($url, $cacheFile, $ttl, $timeout, $sha256, $signature, $publicKey);
-		if ($format === null) {
-			$path = parse_url($url, PHP_URL_PATH);
-			$format = StoreFormat::fromPath(is_string($path) ? $path : $url);
-		}
-
-		return self::fromString($contents, self::resolveFormat($url, $format), null, $passphrase, $defaults);
+		return StoreDocumentFactory::openRemote($url, $format, $defaults, $cacheFile, $ttl, $timeout, $passphrase, $sha256, $signature, $publicKey);
 	}
 
 	/**
@@ -613,24 +554,7 @@ class Store
 		?string              $signature = null,
 		?string              $publicKey = null,
 	) : Promise {
-		$path = parse_url($url, PHP_URL_PATH);
-		$resolvedFormat = self::resolveFormat($url, $format ?? StoreFormat::fromPath(is_string($path) ? $path : $url));
-		$resolver = new PromiseResolver();
-		Server::getInstance()->getAsyncPool()->submitTask(new StoreRemoteLoadAsyncTask(
-			$url,
-			$resolvedFormat,
-			$defaults,
-			$cacheFile,
-			$ttl,
-			$timeout,
-			$passphrase,
-			$sha256,
-			$signature,
-			$publicKey,
-			$resolver,
-		));
-
-		return $resolver->getPromise();
+		return StoreDocumentFactory::openRemoteAsync($url, $format, $defaults, $cacheFile, $ttl, $timeout, $passphrase, $sha256, $signature, $publicKey);
 	}
 
 	/**
@@ -653,19 +577,7 @@ class Store
 		?string              $passphrase,
 		bool                 $dispatchEvents,
 	) : Promise {
-		$resolver = new PromiseResolver();
-		$promise = $resolver->getPromise();
-		$resolvedFormat = self::resolveFormat($file, $format);
-		Server::getInstance()->getAsyncPool()->submitTask(new StoreLoadAsyncTask(
-			$file,
-			$resolvedFormat,
-			$defaults,
-			$passphrase,
-			$dispatchEvents,
-			$resolver,
-		));
-
-		return $promise;
+		return StoreDocumentFactory::openAsync($file, $format, $defaults, $passphrase, $dispatchEvents);
 	}
 
 	/**
@@ -826,11 +738,7 @@ class Store
 	 */
 	public function enableAudit(string $path, bool $includeValues = false) : self
 	{
-		$this->disableAudit();
-		$this->auditLog = new StoreAuditLog($path, $includeValues);
-		$this->auditListener = $this->watchPath('', function(StoreChangeEvent $event) : void {
-			$this->auditLog?->record($event);
-		});
+		$this->observer->enableAudit($path, $includeValues);
 
 		return $this;
 	}
@@ -838,17 +746,13 @@ class Store
 	/** @return StoreAuditLog|null Active audit sink. */
 	public function auditLog() : ?StoreAuditLog
 	{
-		return $this->auditLog;
+		return $this->observer->auditLog();
 	}
 
 	/** @return self This Store instance. */
 	public function disableAudit() : self
 	{
-		if ($this->auditListener !== null) {
-			$this->unwatchPath($this->auditListener);
-		}
-		$this->auditListener = null;
-		$this->auditLog = null;
+		$this->observer->disableAudit();
 
 		return $this;
 	}
@@ -907,7 +811,7 @@ class Store
 	 */
 	public function on(StoreHook $event, callable $listener) : self
 	{
-		$this->hooks[$event->value][] = $listener;
+		$this->hooks->on($event, $listener, $listener(...));
 
 		return $this;
 	}
@@ -921,11 +825,7 @@ class Store
 	 */
 	public function off(StoreHook $event, callable $listener) : self
 	{
-		$listeners = $this->hooks[$event->value] ?? [];
-		$this->hooks[$event->value] = array_values(array_filter(
-			$listeners,
-			static fn(callable $registered) : bool => $registered !== $listener,
-		));
+		$this->hooks->off($event, $listener);
 
 		return $this;
 	}
@@ -939,15 +839,14 @@ class Store
 	 */
 	public function beginTransaction() : self
 	{
-		$this->transactionDepth++;
-		$this->transactionSnapshots[] = [
-			'values' => $this->values,
-			'loadedValues' => $this->loadedValues,
-			'nestedCache' => $this->nestedCache,
-			'revision' => $this->revision,
-			'dirty' => $this->dirty,
-			'autoSavePending' => $this->autoSavePending,
-		];
+		$this->transactionState->begin(new StoreTransactionSnapshot(
+			$this->values,
+			$this->loadedValues,
+			$this->nestedCache,
+			$this->revision,
+			$this->dirty,
+			$this->autoSavePending,
+		));
 
 		return $this;
 	}
@@ -962,32 +861,32 @@ class Store
 	 */
 	public function commitTransaction(bool $save = false, bool $async = false) : ?Promise
 	{
-		if ($this->transactionDepth === 0) {
+		if (!$this->transactionState->isActive()) {
 			throw new StoreException('There is no active Store transaction.');
 		}
 
-		$snapshot = array_pop($this->transactionSnapshots);
-		$this->transactionDepth--;
-		if ($this->transactionDepth > 0 || $snapshot === null) {
+		$snapshot = $this->transactionState->finish();
+		$depth = $this->transactionState->depth();
+		if ($depth > 0 || $snapshot === null) {
 			return null;
 		}
 
-		$changed = $this->values !== $snapshot['values'];
+		$changed = $this->values !== $snapshot->values;
 		if (!$changed) {
-			$this->autoSavePending = $snapshot['autoSavePending'];
-			$this->dispatch(new StoreTransactionEvent($this, true, false, $this->transactionDepth));
+			$this->autoSavePending = $snapshot->autoSavePending;
+			$this->dispatch(new StoreTransactionEvent($this, true, false, $depth));
 			return null;
 		}
 
 		if ($save) {
 			$promise = $this->save($async);
-			$this->dispatch(new StoreTransactionEvent($this, true, true, $this->transactionDepth));
+			$this->dispatch(new StoreTransactionEvent($this, true, true, $this->transactionState->depth()));
 
 			return $promise;
 		}
 
 		$this->requestAutoSave();
-		$this->dispatch(new StoreTransactionEvent($this, true, true, $this->transactionDepth));
+		$this->dispatch(new StoreTransactionEvent($this, true, true, $this->transactionState->depth()));
 
 		return null;
 	}
@@ -1000,21 +899,21 @@ class Store
 	 */
 	public function rollbackTransaction() : self
 	{
-		if ($this->transactionDepth === 0) {
+		if (!$this->transactionState->isActive()) {
 			throw new StoreException('There is no active Store transaction.');
 		}
 
-		$snapshot = array_pop($this->transactionSnapshots);
-		$this->transactionDepth--;
+		$snapshot = $this->transactionState->finish();
+		$depth = $this->transactionState->depth();
 		if ($snapshot !== null) {
-			$changed = $this->values !== $snapshot['values'];
-			$this->values = $snapshot['values'];
-			$this->loadedValues = $snapshot['loadedValues'];
-			$this->nestedCache = $snapshot['nestedCache'];
-			$this->revision = max($this->revision, $snapshot['revision']) + 1;
-			$this->dirty = $snapshot['dirty'];
-			$this->autoSavePending = $snapshot['autoSavePending'];
-			$this->dispatch(new StoreTransactionEvent($this, false, $changed, $this->transactionDepth));
+			$changed = $this->values !== $snapshot->values;
+			$this->values = $snapshot->values;
+			$this->loadedValues = $snapshot->loadedValues;
+			$this->nestedCache = $snapshot->nestedCache;
+			$this->revision = max($this->revision, $snapshot->revision) + 1;
+			$this->dirty = $snapshot->dirty;
+			$this->autoSavePending = $snapshot->autoSavePending;
+			$this->dispatch(new StoreTransactionEvent($this, false, $changed, $depth));
 		}
 
 		return $this;
@@ -1037,7 +936,7 @@ class Store
 
 			return $this->commitTransaction($save, $async);
 		} catch (\Throwable $exception) {
-			if ($this->transactionDepth > 0) {
+			if ($this->transactionState->isActive()) {
 				$this->rollbackTransaction();
 			}
 
@@ -1142,7 +1041,7 @@ class Store
 	 */
 	public function mergeExternal(array $external, bool $apply = false) : StoreMergeResult
 	{
-		$result = $this->calculateMerge($external);
+		$result = StoreMerger::merge($this->loadedValues, $this->values, $external);
 		if (!$result->isClean()) {
 			$this->dispatch(new StoreConflictDetectedEvent($this, $result));
 		}
@@ -1171,27 +1070,7 @@ class Store
 	 */
 	public function resolveMerge(StoreMergeResult $result, callable $resolver) : self
 	{
-		$values = $result->values();
-		foreach ($result->conflicts() as $conflict) {
-			$decision = $resolver($conflict);
-			if (!$decision instanceof StoreMergeDecision) {
-				throw new StoreException('A Store merge resolver must return StoreMergeDecision.');
-			}
-			$exists = true;
-			$value = match ($decision->source()) {
-				'local' => $conflict->localValue(),
-				'remote' => $conflict->remoteValue(),
-				'value' => $decision->customValue(),
-				default => throw new StoreException('Unknown Store merge decision source.'),
-			};
-			if ($decision->source() === 'local') {
-				$exists = $conflict->localExists();
-			} elseif ($decision->source() === 'remote') {
-				$exists = $conflict->remoteExists();
-			}
-			StoreValueTree::write($values, $conflict->path(), $exists, $value);
-		}
-
+		$values = StoreMerger::resolve($result, $resolver(...));
 		$this->setAll($values);
 		$resolved = new StoreMergeResult($values, [], true);
 		$this->dispatch(new StoreMergeEvent($this, $resolved));
@@ -1218,7 +1097,7 @@ class Store
 		}
 
 		$external = $this->activeCodec()->decode($contents, $this->passphrase);
-		$result = $this->calculateMerge($external);
+		$result = StoreMerger::merge($this->loadedValues, $this->values, $external);
 		if (!$apply || !$result->isClean()) {
 			if (!$result->isClean()) {
 				$this->dispatch(new StoreConflictDetectedEvent($this, $result));
@@ -1273,12 +1152,7 @@ class Store
 	 */
 	public function enableHistory(int $limit = 100) : self
 	{
-		if ($limit < 1) {
-			throw new StoreException('A Store history must keep at least one record.');
-		}
-
-		$this->historyLimit = $limit;
-		$this->history = array_slice($this->history, -$limit);
+		$this->observer->enableHistory($limit);
 
 		return $this;
 	}
@@ -1290,8 +1164,7 @@ class Store
 	 */
 	public function disableHistory() : self
 	{
-		$this->historyLimit = 0;
-		$this->history = [];
+		$this->observer->disableHistory();
 
 		return $this;
 	}
@@ -1303,7 +1176,7 @@ class Store
 	 */
 	public function history() : array
 	{
-		return $this->history;
+		return $this->observer->history();
 	}
 
 	/**
@@ -1479,15 +1352,7 @@ class Store
 	 */
 	public function watchPath(string $path, callable $listener) : int
 	{
-		if ($path !== '') {
-			$found = false;
-			PathAccessor::get([], $path, $found);
-		}
-
-		$id = $this->nextPathListener++;
-		$this->pathListeners[$id] = ['path' => $path, 'listener' => $listener];
-
-		return $id;
+		return $this->observer->watchPath($path, $listener);
 	}
 
 	/**
@@ -1498,13 +1363,7 @@ class Store
 	 */
 	public function unwatchPath(int $id) : bool
 	{
-		if (!isset($this->pathListeners[$id])) {
-			return false;
-		}
-
-		unset($this->pathListeners[$id]);
-
-		return true;
+		return $this->observer->unwatchPath($id);
 	}
 
 	/**
@@ -1642,15 +1501,7 @@ class Store
 	 */
 	public function getString(string $key, ?string $default = null) : ?string
 	{
-		$value = $this->get($key, $default);
-		if ($value instanceof StoreSecret) {
-			return $value->reveal();
-		}
-		if ($value !== null && !is_string($value)) {
-			throw new StoreException("Store value '{$key}' must be a string.");
-		}
-
-		return $value;
+		return StoreValueReader::asString($this->get($key, $default), $key);
 	}
 
 	/**
@@ -1664,12 +1515,7 @@ class Store
 	 */
 	public function getInt(string $key, ?int $default = null) : ?int
 	{
-		$value = $this->get($key, $default);
-		if ($value !== null && !is_int($value)) {
-			throw new StoreException("Store value '{$key}' must be an integer.");
-		}
-
-		return $value;
+		return StoreValueReader::asInt($this->get($key, $default), $key);
 	}
 
 	/**
@@ -1683,12 +1529,7 @@ class Store
 	 */
 	public function getFloat(string $key, ?float $default = null) : ?float
 	{
-		$value = $this->get($key, $default);
-		if ($value !== null && !is_float($value) && !is_int($value)) {
-			throw new StoreException("Store value '{$key}' must be a float.");
-		}
-
-		return $value === null ? null : (float) $value;
+		return StoreValueReader::asFloat($this->get($key, $default), $key);
 	}
 
 	/**
@@ -1702,12 +1543,7 @@ class Store
 	 */
 	public function getBool(string $key, ?bool $default = null) : ?bool
 	{
-		$value = $this->get($key, $default);
-		if ($value !== null && !is_bool($value)) {
-			throw new StoreException("Store value '{$key}' must be a boolean.");
-		}
-
-		return $value;
+		return StoreValueReader::asBool($this->get($key, $default), $key);
 	}
 
 	/**
@@ -1721,22 +1557,7 @@ class Store
 	 */
 	public function getEnum(string $key, string $enum, ?BackedEnum $default = null) : ?BackedEnum
 	{
-		$value = $this->get($key, $default);
-		if ($value === null) {
-			return null;
-		}
-		if (!enum_exists($enum)) {
-			throw new StoreException("Store enum '{$enum}' must be a backed enum.");
-		}
-		if ($value instanceof $enum) {
-			return $value;
-		}
-
-		try {
-			return $enum::from($value);
-		} catch (\Throwable $exception) {
-			throw new StoreException("Store value '{$key}' is not a valid {$enum} value.", 0, $exception);
-		}
+		return StoreValueReader::asEnum($this->get($key, $default), $key, $enum);
 	}
 
 	/**
@@ -1746,12 +1567,7 @@ class Store
 	 */
 	public function getList(string $key, ?array $default = null) : ?array
 	{
-		$value = $this->getArray($key, $default);
-		if ($value !== null && !array_is_list($value)) {
-			throw new StoreException("Store value '{$key}' must be a list.");
-		}
-
-		return $value;
+		return StoreValueReader::asList($this->getArray($key, $default), $key);
 	}
 
 	/**
@@ -1761,12 +1577,7 @@ class Store
 	 */
 	public function getMap(string $key, ?array $default = null) : ?array
 	{
-		$value = $this->getArray($key, $default);
-		if ($value !== null && $value !== [] && array_is_list($value)) {
-			throw new StoreException("Store value '{$key}' must be an associative map.");
-		}
-
-		return $value;
+		return StoreValueReader::asMap($this->getArray($key, $default), $key);
 	}
 
 	/**
@@ -1776,22 +1587,7 @@ class Store
 	 */
 	public function getDateTime(string $key, ?DateTimeImmutable $default = null) : ?DateTimeImmutable
 	{
-		$value = $this->get($key, $default);
-		if ($value === null) {
-			return null;
-		}
-		if ($value instanceof DateTimeImmutable) {
-			return $value;
-		}
-		if (!$value instanceof DateTimeInterface && !is_string($value)) {
-			throw new StoreException("Store value '{$key}' must be a date/time string.");
-		}
-
-		try {
-			return $value instanceof DateTimeInterface ? DateTimeImmutable::createFromInterface($value) : new DateTimeImmutable($value);
-		} catch (\Throwable $exception) {
-			throw new StoreException("Store value '{$key}' is not a valid date/time.", 0, $exception);
-		}
+		return StoreValueReader::asDateTime($this->get($key, $default), $key);
 	}
 
 	/**
@@ -1805,12 +1601,7 @@ class Store
 	 */
 	public function getArray(string $key, ?array $default = null) : ?array
 	{
-		$value = $this->get($key, $default);
-		if ($value !== null && !is_array($value)) {
-			throw new StoreException("Store value '{$key}' must be an array.");
-		}
-
-		return $value;
+		return StoreValueReader::asArray($this->get($key, $default), $key);
 	}
 
 	/**
@@ -1824,14 +1615,7 @@ class Store
 	 */
 	public function getStringList(string $key, array $default = []) : array
 	{
-		$value = $this->getArray($key, $default) ?? [];
-		foreach ($value as $item) {
-			if (!is_string($item)) {
-				throw new StoreException("Store value '{$key}' must contain only strings.");
-			}
-		}
-
-		return array_values($value);
+		return StoreValueReader::asStringList($this->getArray($key, $default), $key);
 	}
 
 	/**
@@ -1857,8 +1641,8 @@ class Store
 		$this->nestedCache = [];
 		$this->revision++;
 		$this->dirty = true;
-		$this->recordChange($key, $found ? $oldValue : null, $value, 'set');
-		$this->notifyPathListeners($key, $found ? $oldValue : null, $value, 'set');
+		$this->observer->record($key, $found ? $oldValue : null, $value, 'set', $this->revision);
+		$this->observer->notify($this, $key, $found ? $oldValue : null, $value, 'set');
 		$this->requestAutoSave();
 	}
 
@@ -1882,8 +1666,8 @@ class Store
 		$this->nestedCache = [];
 		$this->revision++;
 		$this->dirty = true;
-		$this->recordChange(null, $oldValues, $values, 'replace');
-		$this->notifyPathListeners(null, $oldValues, $values, 'replace');
+		$this->observer->record(null, $oldValues, $values, 'replace', $this->revision);
+		$this->observer->notify($this, null, $oldValues, $values, 'replace');
 		$this->requestAutoSave();
 	}
 
@@ -1906,8 +1690,8 @@ class Store
 		$this->nestedCache = [];
 		$this->revision++;
 		$this->dirty = true;
-		$this->recordChange($key, $oldValue, null, 'remove');
-		$this->notifyPathListeners($key, $oldValue, null, 'remove');
+		$this->observer->record($key, $oldValue, null, 'remove', $this->revision);
+		$this->observer->notify($this, $key, $oldValue, null, 'remove');
 		$this->requestAutoSave();
 	}
 
@@ -1957,8 +1741,8 @@ class Store
 		$this->nestedCache = [];
 		$this->revision++;
 		$this->dirty = true;
-		$this->recordChange(null, $oldValues, $values, 'defaults');
-		$this->notifyPathListeners(null, $oldValues, $values, 'defaults');
+		$this->observer->record(null, $oldValues, $values, 'defaults', $this->revision);
+		$this->observer->notify($this, null, $oldValues, $values, 'defaults');
 		$this->requestAutoSave();
 	}
 
@@ -1986,9 +1770,9 @@ class Store
 	 */
 	public function diff(?array $against = null) : array
 	{
-		$set = [];
-		$remove = [];
-		$this->buildDiff($this->values, $against ?? $this->loadedValues, '', $set, $remove);
+		$patch = StoreValueTree::diff($this->values, $against ?? $this->loadedValues);
+		$set = $patch['set'];
+		$remove = $patch['remove'];
 
 		return ['set' => $set, 'remove' => $remove];
 	}
@@ -2085,7 +1869,7 @@ class Store
 		if ($this->path === '') {
 			throw new StoreException('A path is required to save this Store.');
 		}
-		$this->asyncGeneration++;
+		$this->asyncSaveState->invalidate();
 
 		try {
 			if (!$this->dispatchCancellable(new StoreBeforeWriteEvent($this, false))) {
@@ -2093,13 +1877,13 @@ class Store
 			}
 			$this->emit(StoreHook::BeforeSave);
 			$contents = $this->toString();
-			$this->writeAtomically($this->path, $contents);
+			$this->fileWriter->writeAtomically($this->path, $contents, $this->sourceHash);
 			$this->sourceContents = $contents;
 			$this->sourceHash = hash('sha256', $contents);
 			$this->loadedValues = $this->values;
 			$this->autoSavePending = false;
 			$this->dirty = false;
-			$this->resolveQueuedSaves(true);
+			$this->asyncSaveState->resolveQueued(true);
 			$this->emit(StoreHook::AfterSave);
 			$this->dispatch(new StoreSaveEvent($this, false));
 			$this->logger?->debug('Saved Store document synchronously.');
@@ -2137,15 +1921,8 @@ class Store
 		if ($this->customCodec !== null) {
 			throw new StoreException('Custom Store codecs must be saved synchronously because they cannot be sent to an async worker.');
 		}
-		if ($this->activeSavePromise !== null) {
-			if ($this->activeSaveRevision === $this->revision) {
-				return $this->activeSavePromise;
-			}
-
-			$resolver = new PromiseResolver();
-			$this->queuedSaveResolvers[] = $resolver;
-
-			return $resolver->getPromise();
+		if (($waiting = $this->asyncSaveState->join($this->revision)) !== null) {
+			return $waiting;
 		}
 
 		$this->autoSavePending = false;
@@ -2163,9 +1940,9 @@ class Store
 	 */
 	public function cancelPendingWrites() : self
 	{
-		$this->asyncGeneration++;
+		$this->asyncSaveState->invalidate();
 		$this->autoSavePending = false;
-		$this->rejectQueuedSaves();
+		$this->asyncSaveState->rejectQueued();
 
 		return $this;
 	}
@@ -2192,21 +1969,19 @@ class Store
 
 		$this->emit(StoreHook::BeforeSave);
 		$revision = $this->revision;
-		$generation = $this->asyncGeneration;
-		$this->activeSavePromise = $promise;
-		$this->activeSaveRevision = $revision;
-		$promise->onCompletion(function(bool $saved) use ($revision) : void {
-			$this->activeSavePromise = null;
-			$this->activeSaveRevision = null;
+		$generation = $this->asyncSaveState->generation();
+		$this->asyncSaveState->begin($revision, $promise);
+		$promise->onCompletion(function(bool $saved) use ($revision, $promise) : void {
+			$this->asyncSaveState->finish($promise);
 			if ($saved && $revision === $this->revision) {
 				$this->autoSavePending = false;
 				$this->dirty = false;
-				$this->resolveQueuedSaves(true);
+				$this->asyncSaveState->resolveQueued(true);
 
 				return;
 			}
 
-			if ($revision !== $this->revision && ($this->queuedSaveResolvers !== [] || $this->autoSavePending)) {
+			if ($revision !== $this->revision && ($this->asyncSaveState->hasQueued() || $this->autoSavePending)) {
 				$this->autoSavePending = false;
 				$this->startSaveAsync();
 
@@ -2214,26 +1989,23 @@ class Store
 			}
 
 			if (!$saved) {
-				$this->rejectQueuedSaves();
+				$this->asyncSaveState->rejectQueued();
 			}
 		}, function() use ($promise) : void {
-			if ($this->activeSavePromise === $promise) {
-				$this->activeSavePromise = null;
-				$this->activeSaveRevision = null;
-			}
+			$this->asyncSaveState->finish($promise);
 
-			if ($this->activeSaveRevision !== $this->revision && ($this->queuedSaveResolvers !== [] || $this->autoSavePending)) {
+			if ($this->asyncSaveState->activeRevision() !== $this->revision && ($this->asyncSaveState->hasQueued() || $this->autoSavePending)) {
 				$this->autoSavePending = false;
 				$this->startSaveAsync();
 			} else {
-				$this->rejectQueuedSaves();
+				$this->asyncSaveState->rejectQueued();
 			}
 		});
 
 		$workerResolver = new PromiseResolver();
 		$workerPromise = $workerResolver->getPromise();
 		$workerPromise->onCompletion(function(string $temporaryPath) use ($resolver, $revision, $generation) : void {
-			if ($generation !== $this->asyncGeneration || $revision !== $this->revision) {
+			if ($generation !== $this->asyncSaveState->generation() || $revision !== $this->revision) {
 				@unlink($temporaryPath);
 				$resolver->resolve(false);
 
@@ -2241,7 +2013,7 @@ class Store
 			}
 
 			try {
-				$this->replaceTemporaryFile($temporaryPath);
+				$this->fileWriter->replaceTemporaryFile($temporaryPath, $this->path, $this->sourceHash);
 
 				$this->sourceContents = null;
 				$this->sourceHash = is_file($this->path) ? (hash_file('sha256', $this->path) ?: null) : null;
@@ -2266,30 +2038,6 @@ class Store
 	}
 
 	/**
-	 * Resolves callers waiting for the latest queued snapshot.
-	 */
-	private function resolveQueuedSaves(bool $saved) : void
-	{
-		$resolvers = $this->queuedSaveResolvers;
-		$this->queuedSaveResolvers = [];
-		foreach ($resolvers as $resolver) {
-			$resolver->resolve($saved);
-		}
-	}
-
-	/**
-	 * Rejects callers waiting for a snapshot that could not be written.
-	 */
-	private function rejectQueuedSaves() : void
-	{
-		$resolvers = $this->queuedSaveResolvers;
-		$this->queuedSaveResolvers = [];
-		foreach ($resolvers as $resolver) {
-			$resolver->reject();
-		}
-	}
-
-	/**
 	 * Reloads the Store synchronously or asynchronously.
 	 *
 	 * The named async option keeps synchronous and asynchronous reloads under
@@ -2301,6 +2049,7 @@ class Store
 	 */
 	public function reload(bool $async = false) : ?Promise
 	{
+		$this->assertNoActiveTransaction('reload');
 		if ($async) {
 			return $this->reloadInBackground();
 		}
@@ -2357,6 +2106,7 @@ class Store
 	 */
 	public function reloadValidated(StoreSchema $schema) : void
 	{
+		$this->assertNoActiveTransaction('validated reload');
 		if ($this->path === '') {
 			throw new StoreException('This Store has no file path.');
 		}
@@ -2385,6 +2135,12 @@ class Store
 	 */
 	public function reloadValidatedAsync(StoreSchema $schema) : Promise
 	{
+		if ($this->transactionState->isActive()) {
+			$resolver = new PromiseResolver();
+			$resolver->reject();
+
+			return $resolver->getPromise();
+		}
 		if ($this->path === '' || $this->customCodec !== null) {
 			$resolver = new PromiseResolver();
 			$resolver->reject();
@@ -2409,7 +2165,7 @@ class Store
 		$loaded->onCompletion(function(Store $candidate) use ($resolver, $schema, $revision) : void {
 			$this->activeReloadPromise = null;
 			try {
-				if ($revision !== $this->revision) {
+				if ($revision !== $this->revision || $this->transactionState->isActive()) {
 					throw new StoreException('Validated Store reload became stale before it could be applied.');
 				}
 				$result = $schema->validate($candidate);
@@ -2454,6 +2210,7 @@ class Store
 	 */
 	public function reloadIfChanged() : bool
 	{
+		$this->assertNoActiveTransaction('reload-if-changed');
 		if ($this->path === '') {
 			throw new StoreException('This Store has no file path.');
 		}
@@ -2495,6 +2252,12 @@ class Store
 	 */
 	private function reloadInBackground() : Promise
 	{
+		if ($this->transactionState->isActive()) {
+			$resolver = new PromiseResolver();
+			$resolver->reject();
+
+			return $resolver->getPromise();
+		}
 		if ($this->customCodec !== null) {
 			$resolver = new PromiseResolver();
 			$resolver->reject();
@@ -2525,7 +2288,7 @@ class Store
 				: self::openAsyncInternal($this->path, $this->format, [], $this->passphrase, false);
 			$loaded->onCompletion(function(Store $store) use ($resolver, $revision) : void {
 				$this->activeReloadPromise = null;
-				if ($revision !== $this->revision) {
+				if ($revision !== $this->revision || $this->transactionState->isActive()) {
 					$resolver->reject();
 
 					return;
@@ -2551,8 +2314,8 @@ class Store
 			});
 		};
 		$waitForWrites = function() use (&$waitForWrites, $load) : void {
-			if ($this->activeSavePromise !== null) {
-				$this->activeSavePromise->onCompletion($waitForWrites, $waitForWrites);
+			if (($activeSave = $this->asyncSaveState->activePromise()) !== null) {
+				$activeSave->onCompletion($waitForWrites, $waitForWrites);
 
 				return;
 			}
@@ -2564,21 +2327,11 @@ class Store
 		return $promise;
 	}
 
-	private static function resolveFormat(string $file, StoreFormat|int|null $format) : StoreFormat
+	private function assertNoActiveTransaction(string $operation) : void
 	{
-		if ($format instanceof StoreFormat) {
-			return $format;
+		if ($this->transactionState->isActive()) {
+			throw new StoreException("Cannot perform {$operation} while a Store transaction is active.");
 		}
-		if ($format === null) {
-			return StoreFormat::fromPath($file);
-		}
-
-		return match ((string) $format) {
-			'0' => StoreFormat::Ini,
-			'1' => StoreFormat::Json,
-			'2' => StoreFormat::Yaml,
-			default => throw new StoreException("Unsupported numeric Store format '{$format}'."),
-		};
 	}
 
 	/**
@@ -2588,29 +2341,15 @@ class Store
 	 */
 	private function readReloadCandidate() : array
 	{
-		if (count($this->dependencies()) > 1) {
-			$included = StoreIncludeLoader::load($this->path, $this->format, $this->passphrase);
-			$contents = file_get_contents($this->path);
+		$withIncludes = count($this->dependencies()) > 1;
 
-			return [
-				'values' => $included['values'],
-				'contents' => $contents === false ? null : $contents,
-				'graph' => $included['graph'],
-				'files' => $included['files'],
-			];
-		}
-
-		$contents = file_get_contents($this->path);
-		if ($contents === false) {
-			throw new StoreException("Unable to read Store file '{$this->path}'.");
-		}
-
-		return [
-			'values' => $this->activeCodec()->decode($contents, $this->passphrase),
-			'contents' => $contents,
-			'graph' => null,
-			'files' => [],
-		];
+		return StoreFileReader::readReloadCandidate(
+			$this->path,
+			$this->format,
+			$this->passphrase,
+			$withIncludes,
+			$this->activeCodec(...),
+		);
 	}
 
 	/**
@@ -2651,211 +2390,15 @@ class Store
 		}
 
 		$this->autoSavePending = true;
-		if ($this->transactionDepth > 0) {
+		if ($this->transactionState->isActive()) {
 			return;
 		}
-		if ($this->activeSavePromise !== null) {
+		if ($this->asyncSaveState->activePromise() !== null) {
 			return;
 		}
 
 		$this->autoSavePending = false;
 		$this->startSaveAsync();
-	}
-
-	private function writeAtomically(string $path, string $contents) : void
-	{
-		$directory = dirname($path);
-		if (!is_dir($directory) && !mkdir($directory, 0775, true) && !is_dir($directory)) {
-			throw new StoreException("Unable to create Store directory '{$directory}'.");
-		}
-
-		$tempPath = tempnam($directory, '.store-');
-		if ($tempPath === false) {
-			throw new StoreException("Unable to create a temporary Store file in '{$directory}'.");
-		}
-
-		try {
-			if (file_put_contents($tempPath, $contents) === false) {
-				throw new StoreException("Unable to save Store file '{$path}'.");
-			}
-			if (!chmod($tempPath, $this->filePolicy->mode())) {
-				throw new StoreException("Unable to set Store file permissions for '{$path}'.");
-			}
-
-			$this->replaceTemporaryFile($tempPath, $path);
-		} finally {
-			if (is_file($tempPath)) {
-				@unlink($tempPath);
-			}
-		}
-	}
-
-	private function replaceTemporaryFile(string $temporaryPath, ?string $path = null) : void
-	{
-		$path ??= $this->path;
-		$lock = null;
-		if ($this->filePolicy->locking()) {
-			$lockPath = $path . '.lock';
-			$lock = fopen($lockPath, 'c+');
-			if ($lock === false) {
-				throw new StoreLockException("Unable to open Store lock '{$lockPath}'.");
-			}
-
-			$deadline = microtime(true) + $this->filePolicy->lockTimeout();
-			while (!flock($lock, LOCK_EX | LOCK_NB)) {
-				if (microtime(true) >= $deadline) {
-					$owner = trim((string) @file_get_contents($lockPath));
-					fclose($lock);
-					$ownerMessage = $owner === '' ? 'the owner could not be identified' : "owner information: {$owner}";
-					throw new StoreLockException(sprintf(
-						"Unable to lock Store file '%s' after %.2f seconds; %s.",
-						$path,
-						$this->filePolicy->lockTimeout(),
-						$ownerMessage,
-					));
-				}
-
-				usleep($this->filePolicy->lockPollMicros());
-			}
-
-			if (!flock($lock, LOCK_EX)) {
-				if ($lock !== null) {
-					fclose($lock);
-				}
-
-				throw new StoreLockException("Unable to lock Store file '{$path}'.");
-			}
-			ftruncate($lock, 0);
-			fwrite($lock, sprintf('pid=%d; acquired=%s', getmypid(), date('c')));
-		}
-
-		try {
-			$this->assertFileUnchanged($path);
-			$backupPath = StoreBackupManager::create($path, $this->backupPolicy);
-			if ($backupPath !== null) {
-				$this->dispatch(new StoreBackupEvent($this, $backupPath));
-				$this->logger?->debug("Created Store backup '{$backupPath}'.");
-			}
-
-			if (!rename($temporaryPath, $path) || !chmod($path, $this->filePolicy->mode())) {
-				throw new StoreException("Unable to save Store file '{$path}'.");
-			}
-		} finally {
-			if ($lock !== null) {
-				flock($lock, LOCK_UN);
-				fclose($lock);
-			}
-		}
-	}
-
-	/**
-	 * Recursively builds a set/remove patch.
-	 *
-	 * @param array<string, mixed> $current Current values.
-	 * @param array<string, mixed> $against Previous values.
-	 * @param string               $prefix  Current dot path.
-	 * @param array<string, mixed> $set     Values to write.
-	 * @param list<string>         $remove  Paths to remove.
-	 */
-	private function buildDiff(array $current, array $against, string $prefix, array &$set, array &$remove) : void
-	{
-		$keys = array_unique([...array_keys($current), ...array_keys($against)]);
-		foreach ($keys as $key) {
-			$path = $prefix === '' ? (string) $key : $prefix . '.' . $key;
-			$hasCurrent = array_key_exists($key, $current);
-			$hasPrevious = array_key_exists($key, $against);
-			if (!$hasCurrent) {
-				$remove[] = $path;
-				continue;
-			}
-
-			if (!$hasPrevious) {
-				$set[$path] = $current[$key];
-				continue;
-			}
-
-			$currentValue = $current[$key];
-			$previousValue = $against[$key];
-			if (is_array($currentValue) && is_array($previousValue)) {
-				$this->buildDiff($currentValue, $previousValue, $path, $set, $remove);
-			} elseif ($currentValue !== $previousValue) {
-				$set[$path] = $currentValue;
-			}
-		}
-	}
-
-	/**
-	 * Calculates a merge without changing the Store or dispatching an event.
-	 *
-	 * @param array<string,mixed> $external External value tree.
-	 * @return StoreMergeResult    Provisional merge result.
-	 */
-	private function calculateMerge(array $external) : StoreMergeResult
-	{
-		$conflicts = [];
-		$values = StoreValueTree::merge($this->loadedValues, $this->values, $external, $conflicts);
-
-		return new StoreMergeResult($values, $conflicts);
-	}
-
-	/**
-	 * Adds one mutation to the optional bounded history.
-	 *
-	 * @param string|null $path
-	 * @param mixed       $oldValue
-	 * @param mixed       $newValue
-	 * @param string      $operation
-	 */
-	private function recordChange(?string $path, mixed $oldValue, mixed $newValue, string $operation) : void
-	{
-		if ($this->historyLimit === 0) {
-			return;
-		}
-
-		$this->history[] = new StoreChangeRecord($path, $oldValue, $newValue, $operation, $this->revision, microtime(true));
-		if (count($this->history) > $this->historyLimit) {
-			$this->history = array_slice($this->history, -$this->historyLimit);
-		}
-	}
-
-	/**
-	 * Notifies local path listeners after a mutation has been accepted.
-	 *
-	 * @param string|null $path
-	 * @param mixed       $oldValue
-	 * @param mixed       $newValue
-	 * @param string      $operation
-	 */
-	private function notifyPathListeners(?string $path, mixed $oldValue, mixed $newValue, string $operation) : void
-	{
-		foreach ($this->pathListeners as $listener) {
-			$watched = $listener['path'];
-			if ($watched !== '' && $path !== null && $path !== $watched && !str_starts_with($path, $watched . '.')) {
-				continue;
-			}
-			if ($watched !== '' && $path === null) {
-				continue;
-			}
-
-			($listener['listener'])(new StoreChangeEvent($this, $path, $oldValue, $newValue, $operation));
-		}
-	}
-
-	/**
-	 * Rejects a write when another process changed the file after this Store loaded it.
-	 *
-	 * @throws StoreConflictException If conflict detection is enabled and the file changed.
-	 */
-	private function assertFileUnchanged(string $path) : void
-	{
-		if ($this->filePolicy->conflict() === StoreConflictPolicy::Overwrite || $this->sourceHash === null || !is_file($path)) {
-			return;
-		}
-
-		$currentHash = hash_file('sha256', $path);
-		if ($currentHash !== false && $currentHash !== $this->sourceHash) {
-			throw new StoreConflictException("Store file '{$path}' changed since it was loaded.");
-		}
 	}
 
 	/**
@@ -2865,27 +2408,7 @@ class Store
 	 */
 	private function recoverDecodedFile() : ?array
 	{
-		if ($this->path === '' || !$this->backupPolicy->enabled()) {
-			return null;
-		}
-
-		foreach (StoreBackupManager::list($this->path, $this->backupPolicy) as $backupPath) {
-			$contents = file_get_contents($backupPath);
-			if ($contents === false) {
-				continue;
-			}
-
-			try {
-				$values = $this->activeCodec()->decode($contents, $this->passphrase);
-				StoreBackupManager::restore($backupPath, $this->path, $this->backupPolicy);
-
-				return [$contents, $values, $backupPath];
-			} catch (\Throwable) {
-				continue;
-			}
-		}
-
-		return null;
+		return StoreFileReader::recoverDecodedFile($this->path, $this->passphrase, $this->backupPolicy, $this->activeCodec(...));
 	}
 
 	/**
@@ -2907,9 +2430,7 @@ class Store
 	 */
 	private function emit(StoreHook $event) : void
 	{
-		foreach ($this->hooks[$event->value] ?? [] as $listener) {
-			$listener($this);
-		}
+		$this->hooks->emit($this, $event);
 	}
 
 	/**
@@ -2920,10 +2441,7 @@ class Store
 	 */
 	private function emitError(\Throwable $exception, string $operation) : void
 	{
-		foreach ($this->hooks[StoreHook::Error->value] ?? [] as $listener) {
-			$listener($this, $exception);
-		}
-
+		$this->hooks->emitError($this, $exception);
 		$this->logger?->error("Store {$operation} failed.", $exception);
 		$this->dispatch(new StoreErrorEvent($this, $operation, $exception));
 	}

@@ -51,6 +51,22 @@ final class StoreValueTree
 	}
 
 	/**
+	 * Builds a dot-path patch that transforms one value tree into another.
+	 *
+	 * @param array<string,mixed> $current Current value tree.
+	 * @param array<string,mixed> $against Baseline value tree.
+	 * @return array{set: array<string,mixed>, remove: list<string>} Patch values and removed paths.
+	 */
+	public static function diff(array $current, array $against) : array
+	{
+		$set = [];
+		$remove = [];
+		self::collectDiff($current, $against, '', $set, $remove);
+
+		return ['set' => $set, 'remove' => $remove];
+	}
+
+	/**
 	 * Writes or removes a dot-separated path.
 	 *
 	 * @param array<string,mixed> $values Values to update.
@@ -145,5 +161,39 @@ final class StoreValueTree
 	private static function same(bool $leftExists, mixed $left, bool $rightExists, mixed $right) : bool
 	{
 		return $leftExists === $rightExists && (!$leftExists || $left === $right);
+	}
+
+	/**
+	 * @param array<string,mixed> $current
+	 * @param array<string,mixed> $against
+	 * @param string $prefix
+	 * @param array<string,mixed> $set
+	 * @param list<string> $remove
+	 */
+	private static function collectDiff(array $current, array $against, string $prefix, array &$set, array &$remove) : void
+	{
+		$keys = array_unique([...array_keys($current), ...array_keys($against)]);
+		foreach ($keys as $key) {
+			$path = $prefix === '' ? (string) $key : $prefix . '.' . $key;
+			$hasCurrent = array_key_exists($key, $current);
+			$hasPrevious = array_key_exists($key, $against);
+			if (!$hasCurrent) {
+				$remove[] = $path;
+				continue;
+			}
+
+			if (!$hasPrevious) {
+				$set[$path] = $current[$key];
+				continue;
+			}
+
+			$currentValue = $current[$key];
+			$previousValue = $against[$key];
+			if (is_array($currentValue) && is_array($previousValue)) {
+				self::collectDiff($currentValue, $previousValue, $path, $set, $remove);
+			} elseif ($currentValue !== $previousValue) {
+				$set[$path] = $currentValue;
+			}
+		}
 	}
 }
