@@ -28,9 +28,11 @@ use function dirname;
 use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function flock;
 use function fopen;
 use function ftruncate;
 use function fwrite;
+use function getmypid;
 use function hash_file;
 use function is_dir;
 use function is_file;
@@ -40,13 +42,15 @@ use function rename;
 use function sprintf;
 use function tempnam;
 use function trim;
-use function usleep;
 use function unlink;
-use function flock;
+use function usleep;
 use const LOCK_EX;
 use const LOCK_NB;
+use const LOCK_UN;
 
-/** Owns atomic Store file replacement, conflict checks, backups and inter-process locking. */
+/**
+ * Owns atomic Store file replacement, conflict checks, backups and inter-process locking.
+ */
 final class StoreFileWriter
 {
 	/** @param Closure(string): void $onBackup */

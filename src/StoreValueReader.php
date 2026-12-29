@@ -32,7 +32,9 @@ use function is_float;
 use function is_int;
 use function is_string;
 
-/** @internal Converts values already retrieved by Store. */
+/**
+ * @internal Converts values already retrieved by Store.
+ */
 final class StoreValueReader
 {
 	private function __construct()

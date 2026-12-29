@@ -166,9 +166,9 @@ final class StoreValueTree
 	/**
 	 * @param array<string,mixed> $current
 	 * @param array<string,mixed> $against
-	 * @param string $prefix
+	 * @param string              $prefix
 	 * @param array<string,mixed> $set
-	 * @param list<string> $remove
+	 * @param list<string>        $remove
 	 */
 	private static function collectDiff(array $current, array $against, string $prefix, array &$set, array &$remove) : void
 	{

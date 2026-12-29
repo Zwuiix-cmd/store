@@ -1,0 +1,84 @@
+name: Check, build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+          extensions: mbstring, zip
+          coverage: none
+      - name: Install locked tools
+        run: |
+          composer validate --no-check-publish
+          composer install --prefer-dist --no-interaction --no-progress --ignore-platform-reqs
+      - name: Check syntax and style
+        run: |
+          git ls-files -z '*.php' | xargs -0 -n1 php -l
+          composer cs-check
+      - name: Check the release version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "version: ${GITHUB_REF_NAME#v}" virion.yml
+      - name: Compile PHARs
+        run: |
+          php -d phar.readonly=0 build/compiler.php
+          mkdir dist
+          cp store.phar dist/
+          cd dist
+          php -r 'foreach (glob("*.phar") as $file) { $phar = new Phar($file); if (count($phar) < 2 || (!isset($phar["plugin.yml"]) && !isset($phar["virion.yml"]))) { throw new RuntimeException($file); } }'
+          sha256sum *.phar > SHA256SUMS
+      - name: Install the PocketMine PHP runtime
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pm-php.tgz" https://github.com/pmmp/PHP-Binaries/releases/download/pm5-php-8.4-latest/PHP-8.4-Linux-x86_64-PM5.tar.gz
+          echo "5b9a1a8f103f7b91670336495b531d9a75c05cca3bd544251a7b63d2124bcc6c  $RUNNER_TEMP/pm-php.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/pm-php.tgz" -C "$RUNNER_TEMP" bin
+          echo "$RUNNER_TEMP/bin/php7/bin" >> "$GITHUB_PATH"
+          echo 'memory_limit=-1' > "$RUNNER_TEMP/pm.ini"
+          echo "PHPRC=$RUNNER_TEMP/pm.ini" >> "$GITHUB_ENV"
+      - name: Run tests
+        run: |
+          php -v
+          composer test -- --fail-on-skipped
+      - uses: actions/upload-artifact@v7
+        with:
+          name: store
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: store
+          path: dist
+      - name: Publish the tested files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.phar SHA256SUMS

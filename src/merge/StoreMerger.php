@@ -20,7 +20,9 @@ namespace zwuiix\store\merge;
 use zwuiix\store\data\StoreValueTree;
 use zwuiix\store\exception\StoreException;
 
-/** @internal */
+/**
+ * @internal
+ */
 final class StoreMerger
 {
 	/**

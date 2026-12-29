@@ -53,14 +53,15 @@ function get_build_files(string $basePath) : array
 			$realPath = $file->getRealPath();
 			$localPath = str_replace($basePath . DIRECTORY_SEPARATOR, '', $realPath);
 			$localPath = str_replace('\\', '/', $localPath);
+			if (str_starts_with($localPath, 'src/')) {
+				$localPath = 'src/zwuiix/store/' . substr($localPath, 4);
+			}
 			$files[$localPath] = $realPath;
 		}
 	}
 
-	$pluginYml = $basePath . DIRECTORY_SEPARATOR . 'virion.yml';
-	if (file_exists($pluginYml)) {
-		$files['virion.yml'] = $pluginYml;
-	}
+	$files['virion.yml'] = $basePath . '/virion.yml';
+	$files['LICENSE'] = $basePath . '/LICENSE';
 
 	return $files;
 }
@@ -77,7 +78,7 @@ function compile_phar(string $outputPath, array $files) : void
 	}
 
 	$phar = new Phar($outputPath, 0, basename($outputPath));
-	$phar->setSignatureAlgorithm(Phar::SHA1);
+	$phar->setSignatureAlgorithm(Phar::SHA256);
 	$phar->startBuffering();
 
 	foreach ($files as $localPath => $realPath) {

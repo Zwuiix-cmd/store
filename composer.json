@@ -35,11 +35,12 @@
     }
   ],
   "scripts": {
-    "test": "@php vendor/bin/phpunit",
+    "test": "@php -d auto_prepend_file=tests/bootstrap.php vendor/bin/phpunit",
     "make": [
       "@composer install --classmap-authoritative --ignore-platform-reqs",
       "@php -dphar.readonly=0 build/compiler.php"
     ],
+    "cs-check": "@php vendor/bin/php-cs-fixer fix --dry-run --diff",
     "cs-fixer": [
       "@composer install --classmap-authoritative --ignore-platform-reqs",
       "./vendor/bin/php-cs-fixer fix -v"

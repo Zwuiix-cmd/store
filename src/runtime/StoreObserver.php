@@ -19,9 +19,9 @@ namespace zwuiix\store\runtime;
 
 use zwuiix\store\data\PathAccessor;
 use zwuiix\store\data\StoreChangeRecord;
-use zwuiix\store\Store;
 use zwuiix\store\event\StoreChangeEvent;
 use zwuiix\store\exception\StoreException;
+use zwuiix\store\Store;
 use function array_slice;
 use function count;
 use function microtime;

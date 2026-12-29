@@ -118,7 +118,7 @@ final class StoreAsyncLoadingTest extends TestCase
 		$store = $this->load($path, StoreFormat::Yaml, ['database' => ['port' => 5432, 'ssl' => true]]);
 
 		self::assertSame([
-			'database' => ['host' => 'yaml.example', 'port' => 3306, 'ssl' => true],
+			'database' => ['port' => 3306, 'ssl' => true, 'host' => 'yaml.example'],
 		], $store->all());
 	}
 

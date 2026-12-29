@@ -18,13 +18,15 @@ declare(strict_types=1);
 namespace zwuiix\store\storage;
 
 use Closure;
+use Throwable;
 use zwuiix\store\exception\StoreException;
 use zwuiix\store\StoreCodecInterface;
 use zwuiix\store\StoreFormat;
-use Throwable;
 use function file_get_contents;
 
-/** @internal */
+/**
+ * @internal
+ */
 final class StoreFileReader
 {
 	/**

@@ -36,6 +36,10 @@
 
 Development is validated against the `axolotl-pm/pocketmine-mp` fork locked by this repository. Re-test the virion when targeting another PocketMine distribution or updating the server.
 
+## Releases
+
+Download [`store.phar`](https://github.com/Zwuiix-cmd/store/releases/latest/download/store.phar) and its checksum from [GitHub Releases](https://github.com/Zwuiix-cmd/store/releases). Inject the virion into your plugin during the build. Pin the release tag when importing source code.
+
 ## Installation
 
 `store` is a virion, not a standalone plugin. Its PHAR must be injected into a plugin with a virion-compatible build workflow; do not place it directly in the server's `plugins` directory.

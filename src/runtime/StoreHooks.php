@@ -18,13 +18,15 @@ declare(strict_types=1);
 namespace zwuiix\store\runtime;
 
 use Closure;
+use Throwable;
 use zwuiix\store\Store;
 use zwuiix\store\StoreHook;
-use Throwable;
 use function array_filter;
 use function array_values;
 
-/** @internal */
+/**
+ * @internal
+ */
 final class StoreHooks
 {
 	/** @var array<string, list<array{listener: mixed, callback: Closure}>> */
